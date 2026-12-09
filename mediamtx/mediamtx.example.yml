@@ -14,7 +14,7 @@ hlsSegmentCount: 20
 hlsSegmentDuration: 1s
 hlsPartDuration: 200ms
 srt: no
-# Control API for the analytics app. Not published to the host; only this machine and docker networks may use it.
+# Control API for the analytics app. Not published to the host, and it needs the password below (it can read camera passwords).
 api: yes
 apiAddress: :9997
 # Live video to the browser over WebRTC: the camera's own H.264 is passed through, nothing is re-encoded.
@@ -32,8 +32,9 @@ authInternalUsers:
       - action: publish
       - action: read
       - action: playback
-  - user: any
-    ips: ['127.0.0.1', '::1', '172.16.0.0/12']
+  - user: analytics   # the app's own login to the control API; install.sh puts MEDIAMTX_API_PASS from .env here
+    pass: "__API_PASSWORD__"
+    ips: []
     permissions:
       - action: api
 paths:

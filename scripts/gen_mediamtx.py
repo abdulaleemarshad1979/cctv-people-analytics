@@ -15,7 +15,12 @@ src = sys.argv[1] if len(sys.argv) > 1 else "config/nvrs.json"
 dst = sys.argv[2] if len(sys.argv) > 2 else "config/mediamtx.yml"
 nvrs = json.load(open(src))
 example = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "mediamtx", "mediamtx.example.yml")
-lines = open(example).read().split("\npaths:")[0].split("\n") + ["paths:", "  all_others:"]   # same settings as the example (API, WebRTC)
+api_pass = os.getenv("MEDIAMTX_API_PASS", "")
+if not api_pass and os.path.exists(".env"):
+    api_pass = next((l.split("=", 1)[1].strip() for l in open(".env") if l.startswith("MEDIAMTX_API_PASS=")), "")
+if not api_pass:
+    sys.exit("MEDIAMTX_API_PASS is not set in .env (run install.sh, or add a long random value there)")
+lines = open(example).read().replace("__API_PASSWORD__", api_pass).split("\npaths:")[0].split("\n") + ["paths:", "  all_others:"]   # same settings as the example (API, WebRTC)
 used = set()
 for nvr in nvrs:
     auth = f"{quote(nvr['user'], safe='')}:{quote(nvr['password'], safe='')}"

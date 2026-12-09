@@ -13,14 +13,14 @@ Then connect your cameras **from the website**: sign in, click **Connect cameras
 - fill one NVR's details (IP, port, username, password, first camera, number of cameras) and press **Fill the table below**: camera 1 gets channel 1, camera 2 channel 2, and so on (CP PLUS / Dahua and Hikvision paths built in, or a custom path with `{ch}`), or
 - type each camera's IP, port, username, password and stream path in the table (cameras on different NVRs or standalone IP cameras).
 
-Press **Test** on a row to check the connection, then **Save all changes**; the cameras reconnect within seconds. Passwords are stored in `config/cameras.json` (mode 600) and are never sent back to the browser. The server must be able to reach the camera IPs (e.g. over your Tailscale subnet route). Use each NVR's **sub-stream**.
+Press **Test** on a row to check the connection (camera addresses on this server itself, link-local or multicast are refused), then **Save all changes**; the cameras reconnect within seconds. Passwords are stored in `config/cameras.json` (mode 600) and are never sent back to the browser. The server must be able to reach the camera IPs (e.g. over your Tailscale subnet route). Use each NVR's **sub-stream**.
 
 Optional, if you prefer a MediaMTX relay between NVR and app (cameras left blank in the table use `rtsp://mediamtx:8554/camNN`):
 
 ```bash
 cd /opt/cctv-people-analytics
 sudo nano config/nvrs.json                       # NVR address, user, password, channels
-sudo python3 scripts/gen_mediamtx.py             # writes config/mediamtx.yml: cam01.. = NVR channels (sub-stream)
+sudo python3 scripts/gen_mediamtx.py             # writes config/mediamtx.yml (reads MEDIAMTX_API_PASS from .env): cam01.. = NVR channels (sub-stream)
 sudo docker compose restart mediamtx
 ```
 

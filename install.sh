@@ -53,8 +53,26 @@ if [ -z "$pw_now" ] || [ "$pw_now" = admin123 ]; then
   install -m 600 .env.new .env && rm -f .env.new config/.secret_key
   say "Generated a new dashboard password (shown at the end)"
 fi
+# MediaMTX's control API can read camera passwords: it gets its own random password (in .env for the app, in config/mediamtx.yml for MediaMTX).
+grep -q '^MEDIAMTX_API_PASS=.' .env || { { grep -v '^MEDIAMTX_API_PASS=' .env || true; printf 'MEDIAMTX_API_PASS=%s\n' "$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"; } > .env.new; install -m 600 .env.new .env; rm -f .env.new; }
+api_pass="$(sed -n 's/^MEDIAMTX_API_PASS=//p' .env | head -1)"
 # An untouched earlier copy (no camera paths in it) is replaced so it gets the API and WebRTC settings.
 { [ -f config/mediamtx.yml ] && grep -q 'source:' config/mediamtx.yml; } || cp mediamtx/mediamtx.example.yml config/mediamtx.yml
+if grep -q '__API_PASSWORD__' config/mediamtx.yml; then
+  sed -i "s/__API_PASSWORD__/$api_pass/" config/mediamtx.yml
+elif ! grep -q 'user: analytics' config/mediamtx.yml; then   # an older file with camera paths in it: swap its open API rule for the password one
+  python3 - "$api_pass" <<'PY'
+import re, sys
+p = "config/mediamtx.yml"
+s = open(p).read()
+rule = re.compile(r"  - user: any\n    ips: \[[^\]]*\]\n    permissions:\n      - action: api\n")
+new = f'  - user: analytics\n    pass: "{sys.argv[1]}"\n    ips: []\n    permissions:\n      - action: api\n'
+if not rule.search(s):
+    sys.exit("config/mediamtx.yml has an API rule I do not recognise: add the analytics user by hand (see mediamtx/mediamtx.example.yml)")
+open(p, "w").write(rule.sub(new, s, count=1))
+PY
+fi
+chmod 600 config/mediamtx.yml   # holds the API and camera passwords
 ips="$(hostname -I 2>/dev/null | awk '{$1=$1; gsub(" ", ","); print}')"
 if [ -n "$ips" ]; then   # browsers need this server's address for live video (an older .env has no such line)
   if ! grep -q '^WEBRTC_HOSTS=' .env; then

@@ -17,12 +17,14 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import base64
 import urllib.error
 import urllib.request
 from collections import deque
@@ -91,6 +93,7 @@ SPARSE_MAX = int(os.getenv("SPARSE_MAX", "10"))
 # Video to the browser goes through MediaMTX over WebRTC (no re-encoding here; the browser decodes the camera's own H.264), as in CCTV_MONITOR.
 # MEDIAMTX_API / MEDIAMTX_WEBRTC_URL are set by docker compose; blank = off and the viewer uses the MJPEG stream.
 RELAY_API = os.getenv("MEDIAMTX_API", "").rstrip("/")
+RELAY_API_USER, RELAY_API_PASS = os.getenv("MEDIAMTX_API_USER", "analytics"), os.getenv("MEDIAMTX_API_PASS", "")
 WHEP_URL = os.getenv("MEDIAMTX_WEBRTC_URL", "").rstrip("/")
 # Live video as LL-HLS from MediaMTX, through this app's login: the camera's own H.264/H.265 passed through (no server CPU),
 # buffered ~1 s by the browser so it plays evenly. Works over the web port alone (WebRTC needs UDP/8189 open).
@@ -187,26 +190,50 @@ def validated_connection(c, saved_password=""):
     return {"host": host, "port": port, "user": user, "password": password, "path": path}
 
 
+def check_camera_host(host):
+    """The camera test and the save screen must not be a way to poke this server's own services: refuse loopback, link-local
+    (cloud metadata), unspecified and multicast addresses, and bare names such as `mediamtx` (Docker service names)."""
+    if "." not in host and ":" not in host:
+        raise ValueError("Use the camera's IP address or its full host name")
+    try:
+        found = {ipaddress.ip_address(host)}
+    except ValueError:
+        try:
+            found = {ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+        except OSError:
+            return   # does not resolve (yet): nothing to reach
+    if any(a.is_loopback or a.is_link_local or a.is_unspecified or a.is_multicast for a in found):
+        raise ValueError("That address is not allowed (this server itself, link-local or multicast)")
+
+
 def connection_url(conn):
     host = f"[{conn['host']}]" if ":" in conn["host"] else conn["host"]
     auth = f"{quote(conn['user'], safe='')}:{quote(conn['password'], safe='')}@" if conn["user"] else ""
     return f"rtsp://{auth}{host}:{conn['port']}{conn['path']}"
 
 
+probe_slots = threading.BoundedSemaphore(2)   # a test holds a thread for up to 18 s: at most two at once
+
+
 def probe(url):
     """Try to open a stream and read one frame. Returns (ok, message); the URL is never echoed."""
+    if not probe_slots.acquire(blocking=False):
+        return False, "Two connection tests are already running. Try again in a few seconds."
     out = {}
 
     def run():
-        cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10000])  # long keyframe gaps need a few seconds
+        cap = None
         try:
+            cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG, [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 10000])  # long keyframe gaps need a few seconds
             if not cap.isOpened():
                 out["r"] = (False, "Could not connect. Check the IP, port, user, password and stream path.")
                 return
             ok, frame = cap.read()
             out["r"] = (True, f"Connected, {frame.shape[1]}x{frame.shape[0]}") if ok else (False, "Connected but no video arrived.")
         finally:
-            cap.release()
+            if cap is not None:
+                cap.release()
+            probe_slots.release()   # freed when the capture really ends, even if the caller timed out
 
     worker = threading.Thread(target=run, daemon=True)
     worker.start()
@@ -227,8 +254,10 @@ def main_path(path):
 
 def hub_call(method, path, body=None):
     """MediaMTX control API call: (status, json). Raises OSError when MediaMTX is unreachable."""
-    req = urllib.request.Request(RELAY_API + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if RELAY_API_PASS:   # config/mediamtx.yml only lets this user reach the API (a password a container on the network does not know)
+        headers["Authorization"] = "Basic " + base64.b64encode(f"{RELAY_API_USER}:{RELAY_API_PASS}".encode()).decode()
+    req = urllib.request.Request(RELAY_API + path, method=method, data=None if body is None else json.dumps(body).encode(), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=4) as res:
             return res.status, json.loads(res.read() or b"null")
@@ -1296,16 +1325,18 @@ def save_sources():
     rows = (request.get_json(silent=True) or {}).get("cameras")
     if not isinstance(rows, list) or len(rows) > 200:
         return jsonify(error="Send a list of cameras"), 400
+    updates = {}
+    for row in rows:
+        cam = engine.cameras.get(row.get("id")) if isinstance(row, dict) else None
+        if cam is None:
+            return jsonify(error=f"Unknown camera {row.get('id') if isinstance(row, dict) else row!r}"), 400
+        try:
+            updates[cam.cfg["id"]] = conn = validated_connection(row, (cam.conn or {}).get("password", ""))
+            if conn and conn != cam.conn:
+                check_camera_host(conn["host"])   # an unchanged saved camera is not re-checked
+        except ValueError as exc:
+            return jsonify(error=f"{cam.cfg['name']}: {exc}"), 400
     with engine.lock:
-        updates = {}
-        for row in rows:
-            cam = engine.cameras.get(row.get("id")) if isinstance(row, dict) else None
-            if cam is None:
-                return jsonify(error=f"Unknown camera {row.get('id') if isinstance(row, dict) else row!r}"), 400
-            try:
-                updates[cam.cfg["id"]] = validated_connection(row, (cam.conn or {}).get("password", ""))
-            except ValueError as exc:
-                return jsonify(error=f"{cam.cfg['name']}: {exc}"), 400
         for cam_id, conn in updates.items():
             cam = engine.cameras[cam_id]
             cam.conn = conn
@@ -1327,6 +1358,10 @@ def test_source():
         return jsonify(ok=False, message=str(exc))
     if conn is None:
         return jsonify(ok=False, message="Enter the camera or NVR IP address first.")
+    try:
+        check_camera_host(conn["host"])
+    except ValueError as exc:
+        return jsonify(ok=False, message=str(exc))
     ok, message = probe(connection_url(conn))
     return jsonify(ok=ok, message=message)
 

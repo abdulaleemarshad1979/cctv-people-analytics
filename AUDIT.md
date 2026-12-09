@@ -36,6 +36,8 @@ Scope note: this repo is the CCTV product only. Drone analytics, SOS alerts and 
 
 ## Stage 2 progress
 
+S6, S7, S8 fixed: MediaMTX control API needs its own password (`MEDIAMTX_API_PASS`, written to `.env` and `config/mediamtx.yml` by install.sh); camera host check refuses this server's own addresses and Docker service names, and at most two connection tests run at once; weights load with `weights_only=True` and are checked against `weights.sha256` before use (`yolov8n.pt` is still a pickle loaded by ultralytics: it is committed to git, so git pins it). Camera passwords are still stored plaintext in `config/cameras.json` (mode 600).
+
 S1, S2, S3, S4 fixed (login hardening): password guard + generated password, random persisted session key, per-address lockout + nginx rate limit, security headers/CSP, optional HTTPS override, Secure cookie. Needs certificates from you to turn HTTPS on; the live site stays HTTP until then.
 
 ## Suggested order (Stage 2 first slice)

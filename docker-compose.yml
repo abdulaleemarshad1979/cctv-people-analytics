@@ -31,6 +31,7 @@ services:
       - ./config:/config
       - ./weights:/weights:ro
     environment:
+      MEDIAMTX_API_PASS: ${MEDIAMTX_API_PASS:-}   # the control API's password (also in config/mediamtx.yml; install.sh makes both)
       MEDIAMTX_API: http://mediamtx:9997          # the app registers cameras here and reads them from MediaMTX (one NVR session each)
       MEDIAMTX_WEBRTC_URL: http://mediamtx:8889   # browsers get live video over WebRTC, MJPEG when that cannot start
       MEDIAMTX_HLS_URL: http://mediamtx:8888      # smooth live video (LL-HLS) through the web port, tried first

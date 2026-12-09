@@ -171,14 +171,14 @@ class FusionCountingModel(nn.Module):
     # ── checkpoint helpers ────────────────────────────────────────────
     def load_backbone_weights(self, dm_count_path=None, csrnet_path=None, device="cpu"):
         if dm_count_path:
-            sd = _clean_state_dict(torch.load(dm_count_path, map_location=device))
+            sd = _clean_state_dict(torch.load(dm_count_path, map_location=device, weights_only=True))
             try:
                 self.dm_model.load_state_dict(sd, strict=True)
             except RuntimeError as exc:
                 raise RuntimeError(f"DM-Count checkpoint is incompatible: {exc}") from exc
             print(f"[Fusion] Loaded DM-Count weights from {dm_count_path}")
         if csrnet_path:
-            sd = _clean_state_dict(torch.load(csrnet_path, map_location=device))
+            sd = _clean_state_dict(torch.load(csrnet_path, map_location=device, weights_only=True))
             try:
                 self.csr_model.load_state_dict(sd, strict=True)
             except RuntimeError as exc:
@@ -186,7 +186,7 @@ class FusionCountingModel(nn.Module):
             print(f"[Fusion] Loaded CSRNet weights from {csrnet_path}")
 
     def load_fusion_head(self, path, device="cpu"):
-        sd = torch.load(path, map_location=device)
+        sd = torch.load(path, map_location=device, weights_only=True)
         if isinstance(sd, dict) and "fusion_head" in sd:
             sd = sd["fusion_head"]
         self.fusion_head.load_state_dict(sd)

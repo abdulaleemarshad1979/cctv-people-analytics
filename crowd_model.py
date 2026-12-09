@@ -4,6 +4,7 @@ Same blend CCTV_MONITOR uses: a fixed 80 % DM-Count / 20 % CSRNet average, or th
 fusion head when a fusion_head.pth exists. Weights are read from the CCTV_MONITOR folder
 (sibling of this one by default) so the ~150 MB of checkpoints are not duplicated.
 """
+import hashlib
 import os
 from pathlib import Path
 
@@ -21,8 +22,23 @@ DM_SHARE = float(os.getenv("FUSION_DM_WEIGHT", "0.8"))
 CSR_SHARE = float(os.getenv("FUSION_CSR_WEIGHT", "0.2"))
 MAX_W = int(os.getenv("CROWD_INFER_WIDTH", "512"))    # same CPU size CCTV_MONITOR uses; ~0.9 s per frame
 MAX_H = int(os.getenv("CROWD_INFER_HEIGHT", "288"))
+SUMS = Path(__file__).with_name("weights.sha256")   # "<sha256>  <file name>" lines, also used by install.sh
 MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+
+
+def verify_checksum(path, sums=SUMS):
+    """Refuse a weight file whose sha256 differs from the listed one (a file not listed is not checked)."""
+    expected = {name: digest for digest, name in (line.split(None, 1) for line in sums.read_text().splitlines() if line.strip())} if sums.is_file() else {}
+    want = expected.get(path.name.strip())
+    if want is None:
+        return
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        raise RuntimeError(f"{path} does not match its sha256 in {sums.name}: refusing to load it")
 
 
 class CrowdCounter:
@@ -30,6 +46,7 @@ class CrowdCounter:
         for path in (DM_WEIGHTS, CSR_WEIGHTS):
             if not path.is_file():
                 raise FileNotFoundError(f"Crowd model weights not found: {path} (set CCTV_MONITOR_DIR)")
+            verify_checksum(path)
         if os.getenv("CROWD_THREADS"):  # process-wide: also slows the YOLO tracker, so off by default
             torch.set_num_threads(int(os.environ["CROWD_THREADS"]))
         self.model = FusionCountingModel(dm_pretrained=False, csr_pretrained=False, freeze_backbones=True,
