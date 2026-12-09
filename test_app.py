@@ -1,4 +1,5 @@
 import unittest
+import unittest.mock
 
 import app
 
@@ -219,7 +220,6 @@ class AppTests(unittest.TestCase):
             self.assertEqual(client.get("/login").status_code, 200)
             self.assertEqual(client.get("/healthz").status_code, 200)
             self.assertEqual(client.get("/static/monitor/img/cm.png").status_code, 302)  # photos need a login
-            real_sleep, app.time.sleep = app.time.sleep, lambda s: None  # skip the 1 s delay on a bad password
             bad = client.post("/login", json={"username": "admin", "password": "nope"})
             self.assertEqual(bad.status_code, 401)
             self.assertEqual(client.get("/nope").status_code, 302)                  # still logged out
@@ -230,7 +230,43 @@ class AppTests(unittest.TestCase):
             self.assertEqual(client.get("/api/cameras").status_code, 401)
         finally:
             app.AUTH = old
-            app.time.sleep = real_sleep
+
+    def test_login_locks_an_address_after_five_wrong_passwords(self):
+        client, old = app.app.test_client(), app.AUTH
+        app.AUTH = ("admin", "s3cret-pass")
+        app.login_fails.clear()
+        try:
+            for _ in range(app.LOGIN_MAX_FAILS):
+                self.assertEqual(client.post("/login", json={"username": "admin", "password": "x"}).status_code, 401)
+            locked = client.post("/login", json={"username": "admin", "password": "s3cret-pass"})   # even the right password
+            self.assertEqual(locked.status_code, 429)
+            self.assertGreater(int(locked.headers["Retry-After"]), 0)
+            other = client.post("/login", json={"username": "admin", "password": "s3cret-pass"}, headers={"X-Real-IP": "10.9.9.9"})
+            self.assertEqual(other.status_code, 200)                      # another address is not affected
+            app.login_fails["127.0.0.1"] = (app.LOGIN_MAX_FAILS, app.time.monotonic() - app.LOGIN_LOCK_S - 1)
+            self.assertEqual(client.post("/login", json={"username": "admin", "password": "s3cret-pass"}).status_code, 200)   # lock expired
+            self.assertNotIn("127.0.0.1", app.login_fails)                # success clears the count
+        finally:
+            app.AUTH = old
+            app.login_fails.clear()
+
+    def test_default_password_is_refused_and_session_key_is_random_and_kept(self):
+        import tempfile
+        from pathlib import Path
+        old = app.AUTH
+        try:
+            app.AUTH = ("admin", app.DEFAULT_PASSWORD)
+            with self.assertRaises(SystemExit):
+                app.require_real_password()
+            app.AUTH = ("admin", "s3cret-pass")
+            app.require_real_password()
+        finally:
+            app.AUTH = old
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(app, "CONFIG_PATH", Path(d) / "cameras.json"):
+            first = app.session_key()
+            self.assertEqual((first, len(first)), (app.session_key(), 64))   # same key on the next start
+            self.assertEqual((Path(d) / ".secret_key").stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(app.AUTH[1], first)
 
     def test_hls_gateway_checks_login_and_known_camera(self):
         engine = app.Engine.__new__(app.Engine)

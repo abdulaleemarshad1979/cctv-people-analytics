@@ -6,7 +6,7 @@
 curl -fsSL https://raw.githubusercontent.com/abdulaleemarshad1979/cctv-people-analytics/main/install.sh | sudo bash
 ```
 
-This installs Docker if missing, clones the repo to `/opt/cctv-people-analytics`, downloads the DM-Count and CSRNet weights (checksum-verified), and starts **MediaMTX** (RTSP/HLS hub), **analytics** (counting and login), and an **Nginx gateway** (authenticated HLS delivery). It prints the dashboard URL and the login: user `admin`, password `admin123`. **Change the password** with `sudo /opt/cctv-people-analytics/scripts/set-password.sh` (asks for the new one) or `sudo /opt/cctv-people-analytics/scripts/set-password.sh 'NewPassword'`. The first build takes a few minutes (PyTorch). Run the same command again to update.
+This installs Docker if missing, clones the repo to `/opt/cctv-people-analytics`, downloads the DM-Count and CSRNet weights (checksum-verified), and starts **MediaMTX** (RTSP/HLS hub), **analytics** (counting and login), and an **Nginx gateway** (authenticated HLS delivery). It prints the dashboard URL and the login: user `admin` and a **random password** generated on first run (a missing or `admin123` password is replaced; the app refuses to start with the public default). **Change the password** with `sudo /opt/cctv-people-analytics/scripts/set-password.sh` (asks for the new one) or `sudo /opt/cctv-people-analytics/scripts/set-password.sh 'NewPassword'`. The first build takes a few minutes (PyTorch). Run the same command again to update.
 
 Then connect your cameras **from the website**: sign in, click **Connect cameras** (top bar), and either
 
@@ -37,7 +37,9 @@ The current deployment uses **Cameras 01–12** (`ACTIVE_CAMERA_COUNT=12`). Came
 
 **Counts are permanent.** IN / OUT are written every 10 s to `config/history.db` (one row per camera per hour); the totals on the site include everything counted before earlier restarts and only ever go up. **Download hourly report** (top bar, pick From / To dates) gives a CSV with every hour per camera, an all-cameras row per hour and the period totals; hours are IST (`REPORT_UTC_OFFSET_MIN`, default 330). Counts from before this feature existed were never stored and cannot be recovered.
 
-Your camera list and settings live in `config/` and weights in `weights/`; neither is overwritten by updates. The image is CPU-only. The dashboard has a login page (cookie session, 12 h, with a Logout button); the default `admin` / `admin123` is public in this repo, so change it. Do not expose port 5000 to the internet; keep it on your LAN/VPN, and put it behind HTTPS if it leaves a trusted network.
+Your camera list and settings live in `config/` and weights in `weights/`; neither is overwritten by updates. The image is CPU-only. The dashboard has a login page (cookie session, 12 h, with a Logout button); the default `admin` / `admin123` is public in this repo, so the app will not start with it (`ALLOW_DEFAULT_PASSWORD=1` overrides, for throwaway tests). After 5 wrong passwords an address is locked out for 15 minutes, and the gateway allows 10 login attempts a minute per address. The session key is random and kept in `config/.secret_key`. Do not expose port 5000 to the internet; keep it on your LAN/VPN.
+
+**HTTPS.** Put your certificate in `config/tls/fullchain.pem` and `config/tls/privkey.pem`, then `sudo docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d`. The site is then `https://<host>` (port 443), `http://<host>:WEB_PORT` redirects to it, the session cookie becomes `Secure` and HSTS is sent. Open port 443 (the WebRTC port 8189 is unchanged). Use this whenever the site leaves a trusted network.
 
 
 One dashboard for up to ~40 CCTV cameras. Each camera has a **role** and a **location**, both editable from the UI (click a tile):
@@ -74,7 +76,7 @@ python3 app.py          # http://127.0.0.1:5000
 python3 -m unittest     # automated tests
 ```
 
-`WEB_HOST=0.0.0.0` exposes it to the network. The login defaults to `admin` / `admin123` (`LOGIN_USER`, `LOGIN_PASSWORD`); change it before exposing the app.
+`WEB_HOST=0.0.0.0` exposes it to the network. Login: `LOGIN_USER`, `LOGIN_PASSWORD`. On `127.0.0.1` the default `admin123` still works; with `WEB_HOST=0.0.0.0` set a real password first.
 
 ## Configure cameras
 

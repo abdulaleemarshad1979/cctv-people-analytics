@@ -7,7 +7,6 @@ inference thread shares one model across all cameras and serves whichever is mos
 """
 import atexit
 import csv
-import hashlib
 import hmac
 import io
 import ipaddress
@@ -16,6 +15,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -1044,15 +1044,38 @@ def detail(cam):
 
 
 # Login: one account, a cookie session and the CCTV_MONITOR-style login page.
-AUTH = (os.getenv("LOGIN_USER", "admin"), os.getenv("LOGIN_PASSWORD", "admin123"))
-PUBLIC_PATHS = {"/login", "/logout", "/healthz", "/authz", "/static/monitor/img/ap_police_logo.png"}  # logo is shown on the login page
+DEFAULT_PASSWORD = "admin123"   # public in this repo: the app refuses to serve with it (require_real_password)
+AUTH = (os.getenv("LOGIN_USER") or "admin", os.getenv("LOGIN_PASSWORD") or DEFAULT_PASSWORD)
+PUBLIC_PATHS = {"/login", "/logout", "/healthz", "/authz", "/static/login.js", "/static/monitor/img/ap_police_logo.png"}  # logo and script are used by the login page
 app.config.update(SESSION_COOKIE_NAME="analytics_session", SESSION_COOKIE_SAMESITE="Lax",
+                  SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE") == "1",   # the HTTPS gateway (docker-compose.tls.yml) sets this
                   PERMANENT_SESSION_LIFETIME=timedelta(hours=12))
+LOGIN_MAX_FAILS, LOGIN_LOCK_S = 5, 900   # failed logins per client address before it is locked out for 15 min
+login_fails, login_fails_lock = {}, threading.Lock()   # address -> (failures, time of the last one)
+
+
+def require_real_password():
+    """Stop start-up while the password is still the public default."""
+    if AUTH[1] == DEFAULT_PASSWORD and os.getenv("ALLOW_DEFAULT_PASSWORD") != "1":
+        raise SystemExit("LOGIN_PASSWORD is the public default. Run scripts/set-password.sh (or set LOGIN_PASSWORD in .env). "
+                         "ALLOW_DEFAULT_PASSWORD=1 overrides this for a throwaway test.")
 
 
 def session_key():
-    """Stable across restarts (so users stay logged in) and changes with the password (logging everyone out)."""
-    return os.getenv("SECRET_KEY") or hashlib.sha256(f"analytics|{AUTH[0]}|{AUTH[1]}".encode()).hexdigest()
+    """Random key kept next to the camera list: survives restarts, says nothing about the password. set-password.sh deletes it to sign everyone out."""
+    if os.getenv("SECRET_KEY"):
+        return os.environ["SECRET_KEY"]
+    path = CONFIG_PATH.parent / ".secret_key"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return path.read_text().strip()
+    except OSError:
+        return secrets.token_hex(32)   # read-only config folder: a key per start, everyone signs in again after a restart
+    with os.fdopen(fd, "w") as f:
+        key = secrets.token_hex(32)
+        f.write(key)
+    return key
 
 
 def safe_redirect(target):
@@ -1060,6 +1083,20 @@ def safe_redirect(target):
     target = str(target or "/")
     bad = not target.startswith("/") or target.startswith(("//", "/\\")) or "://" in target
     return "/" if bad else target
+
+
+def client_ip():
+    return request.headers.get("X-Real-IP") or request.remote_addr   # the gateway sets X-Real-IP; port 5000 is not published
+
+
+def lockout_left(ip):
+    """Seconds this address stays locked out (0 = free); also drops expired entries."""
+    now = time.monotonic()
+    with login_fails_lock:
+        for key in [k for k, (_, at) in login_fails.items() if now - at > LOGIN_LOCK_S]:
+            del login_fails[key]
+        n, at = login_fails.get(ip, (0, 0.0))
+        return int(LOGIN_LOCK_S - (now - at)) + 1 if n >= LOGIN_MAX_FAILS else 0
 
 
 app.secret_key = session_key()   # set at import: Flask opens the session before any request handler runs
@@ -1083,12 +1120,22 @@ def login_page():
 
 @app.post("/login")
 def login_submit():
+    ip = client_ip()
+    wait = lockout_left(ip)
+    if wait:
+        res = jsonify(detail=f"Too many failed attempts. Try again in {wait // 60 + 1} minutes.")
+        res.status_code, res.headers["Retry-After"] = 429, str(wait)
+        return res
     data = request.get_json(silent=True) or {}
     ok = (hmac.compare_digest(str(data.get("username", "")).strip(), AUTH[0])
           & hmac.compare_digest(str(data.get("password", "")), AUTH[1]))
     if not ok:
-        time.sleep(1)  # slows password guessing
+        with login_fails_lock:
+            login_fails[ip] = (login_fails.get(ip, (0, 0.0))[0] + 1, time.monotonic())
+        log.warning("failed login from %s", ip)
         return jsonify(detail="Invalid username or password."), 401
+    with login_fails_lock:
+        login_fails.pop(ip, None)
     session.clear()
     session["user"] = AUTH[0]
     session.permanent = True
@@ -1382,6 +1429,8 @@ def create_engine():
 
 
 if __name__ == "__main__":
+    if os.getenv("WEB_HOST", "127.0.0.1") not in ("127.0.0.1", "localhost", "::1"):
+        require_real_password()
     create_engine()
     app.run(host=os.getenv("WEB_HOST", "127.0.0.1"), port=int(os.getenv("WEB_PORT", "5000")),
             threaded=True, debug=False)

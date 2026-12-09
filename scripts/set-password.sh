@@ -18,6 +18,6 @@ tmp="$(mktemp)"
 grep -v '^LOGIN_PASSWORD=' .env > "$tmp" || true
 printf "LOGIN_PASSWORD='%s'\n" "$pw" >> "$tmp"   # single quotes: docker compose reads it literally ($, # are safe)
 install -m 600 "$tmp" .env
-rm -f "$tmp"
+rm -f "$tmp" config/.secret_key   # a new session key signs everyone out
 docker compose up -d
 echo "Password changed. Everyone is signed out; log in as $(sed -n 's/^LOGIN_USER=\([^ #]*\).*/\1/p' .env) with the new password."

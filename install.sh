@@ -45,6 +45,14 @@ if [ ! -f .env ]; then
   cp .env.example .env
   chmod 600 .env
 fi
+# The repo's default password is public: a missing / blank / admin123 password becomes a random one (the app refuses to start with it).
+pw_now="$(sed -n 's/^LOGIN_PASSWORD=//p' .env | sed "s/[[:space:]]*#.*//; s/^'//; s/'\$//" | head -1)"
+if [ -z "$pw_now" ] || [ "$pw_now" = admin123 ]; then
+  pw="$(head -c 18 /dev/urandom | base64 | tr -d '/+=')"
+  { grep -v '^LOGIN_PASSWORD=' .env || true; printf "LOGIN_PASSWORD='%s'\n" "$pw"; } > .env.new
+  install -m 600 .env.new .env && rm -f .env.new config/.secret_key
+  say "Generated a new dashboard password (shown at the end)"
+fi
 # An untouched earlier copy (no camera paths in it) is replaced so it gets the API and WebRTC settings.
 { [ -f config/mediamtx.yml ] && grep -q 'source:' config/mediamtx.yml; } || cp mediamtx/mediamtx.example.yml config/mediamtx.yml
 ips="$(hostname -I 2>/dev/null | awk '{$1=$1; gsub(" ", ","); print}')"
@@ -68,7 +76,7 @@ port="$(sed -n 's/^WEB_PORT=\([0-9]*\).*/\1/p' .env | head -1)"
 host="$(hostname -I 2>/dev/null | awk '{print $1}')"
 say "Done"
 echo "Dashboard: http://${host:-<server-ip>}:${port:-5000}"
-echo "Login:     $(sed -n 's/^LOGIN_USER=\([^ #]*\).*/\1/p' .env) / $(sed -n "s/^LOGIN_PASSWORD=\(.*\)/\1/p" .env | tr -d "'")   (change it: sudo $DIR/scripts/set-password.sh)"
+echo "Login:     $(sed -n 's/^LOGIN_USER=\([^ #]*\).*/\1/p' .env) / $(sed -n "s/^LOGIN_PASSWORD=\(.*\)/\1/p" .env | tr -d "'")   (change it: sudo $DIR/scripts/set-password.sh; for https see README "HTTPS")"
 echo
 echo "Next: put your NVR details in $DIR/config/nvrs.json, then run:"
 echo "  cd $DIR && python3 scripts/gen_mediamtx.py && docker compose restart mediamtx"

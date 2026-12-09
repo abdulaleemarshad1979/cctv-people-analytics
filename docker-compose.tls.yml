@@ -1,0 +1,13 @@
+# HTTPS for the dashboard. Put the certificate in config/tls/fullchain.pem and config/tls/privkey.pem, then:
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d
+# The site is then https://<host> (port 443); http://<host>:WEB_PORT redirects to it. The session cookie becomes Secure.
+services:
+  analytics:
+    environment:
+      COOKIE_SECURE: "1"
+  gateway:
+    ports:
+      - "443:8443"
+    volumes:
+      - ./docker/nginx-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./config/tls:/etc/nginx/tls:ro
