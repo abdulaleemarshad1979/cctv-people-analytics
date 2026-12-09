@@ -43,11 +43,27 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS",
 # Must be set before torch loads: otherwise its pool spins 7 busy-wait threads that starve the video decoders.
 # Every detector / crowd worker runs on one torch thread (the most CPU-efficient size); throughput comes from more workers.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+class JsonFormatter(logging.Formatter):
+    """One JSON object per line (LOG_JSON=1), for log shippers."""
+
+    def format(self, record):
+        out = {"time": self.formatTime(record), "level": record.levelname, "logger": record.name, "msg": record.getMessage()}
+        if record.exc_info:
+            out["exc"] = self.formatException(record.exc_info)
+        return json.dumps(out)
+
+
+if os.getenv("LOG_JSON") == "1":
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(JsonFormatter())
 log = logging.getLogger("analytics")
 ROOT = Path(__file__).parent
 app = Flask(__name__, static_folder=str(ROOT / "static"))
 CONFIG_PATH = Path(os.getenv("ANALYTICS_CONFIG", str(ROOT / "cameras.json")))
+BACKUP_EVERY_S = 6 * 3600   # history.db is copied to config/backups/ this often (one file a day, newest 14 kept)
 HISTORY_FLUSH_S = 10   # new crossings are written to history.db this often (at most this many seconds of counts can be lost in a crash)
 PEOPLE_SAMPLE_S = 60   # crowd cameras add one head-count sample to the hourly average / peak this often
 MODEL_PATH = os.getenv("PEOPLE_MODEL", str(ROOT / "yolov8n.pt"))
@@ -294,6 +310,19 @@ def shrink(frame, width):
     return cv2.resize(frame, out, interpolation=cv2.INTER_LINEAR)
 
 
+def log_stderr(proc, label):
+    """Pass ffmpeg's error lines to the log (one per 10 s per process at most, camera passwords masked) instead of dropping them."""
+    def run():
+        last = 0.0
+        for raw in proc.stderr:   # ends when the process exits
+            if time.monotonic() - last >= 10:
+                last = time.monotonic()
+                log.warning("%s: ffmpeg: %s", label, re.sub(r"://[^/@\s]*@", "://***@", raw.decode(errors="replace").strip())[:300])
+    thread = threading.Thread(target=run, daemon=True, name=f"ffmpeg-log-{label}")
+    thread.start()
+    return thread
+
+
 class KeyframeReader:
     """cv2.VideoCapture look-alike that decodes keyframes only (ffmpeg -skip_frame nokey), one PPM frame per grab()."""
 
@@ -301,7 +330,8 @@ class KeyframeReader:
         rtsp = ["-rtsp_transport", "tcp", "-timeout", "10000000"] if url.lower().startswith("rtsp://") else []   # stalled camera -> ffmpeg exits -> reconnect
         self.proc = subprocess.Popen([FFMPEG, "-nostdin", "-loglevel", "error", *rtsp, "-skip_frame", "nokey", "-i", url,
                                       "-an", "-fps_mode", "passthrough", "-f", "image2pipe", "-c:v", "ppm", "-"],
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        log_stderr(self.proc, "keyframes")
         self.frame = None
 
     def isOpened(self):
@@ -508,7 +538,8 @@ class Camera:
                          "-pix_fmt", "yuv420p", "-threads", "2", "-force_key_frames", "expr:gte(t,n_forced)",   # a keyframe every 1 s = MediaMTX's 1 s HLS segments
                          "-crf", "24", "-maxrate", f"{kbps}k", "-bufsize", f"{2 * kbps}k",
                          "-f", "rtsp", "-rtsp_transport", "tcp", f"{self.hub_base}/{self.cfg['id']}{name}"],
-                        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    log_stderr(proc, f"{self.cfg['id']}{name}")
                 time.sleep(1)
         except OSError as exc:
             log.warning("%s: H.264 copy %s stopped: %s", self.cfg["name"], name, exc)
@@ -759,7 +790,9 @@ class Engine:
             cam.hub_base, cam.hub_native = self.mediamtx, cam.source.startswith(self.mediamtx + "/")
             cam.conn = validated_connection(raw.get("connection") or {})
             self.cameras[cfg["id"]] = cam
-        self.history = History(CONFIG_PATH.parent / "history.db", int(os.getenv("REPORT_UTC_OFFSET_MIN", "330")))
+        self.backup_dir = CONFIG_PATH.parent / "backups"
+        self.history = History(CONFIG_PATH.parent / "history.db", int(os.getenv("REPORT_UTC_OFFSET_MIN", "330")), self.backup_dir)
+        self.history_ok_at, self.last_backup, self.thread_names, self.started_at = time.monotonic(), None, set(), time.monotonic()
         for cam_id, (n_in, n_out) in self.history.totals().items():
             if cam_id in self.cameras:
                 self.cameras[cam_id].base_in, self.cameras[cam_id].base_out = n_in, n_out
@@ -817,6 +850,9 @@ class Engine:
             self.sync_relay()
 
     def start(self):
+        self.started_at = time.monotonic()
+        self.thread_names = {"health", "history"} | {f"cap-{c.cfg['id']}" for c in list(self.cameras.values())[:ACTIVE_CAMERA_COUNT]} \
+            | {f"inference-{k}" for k in range(INOUT_WORKERS)} | {f"crowd-{k}" for k in range(CROWD_WORKERS)} | ({"relay"} if RELAY_API else set())
         if RELAY_API:
             self.sync_relay()   # before the capture threads start, so they connect once, to the right address
             threading.Thread(target=self.relay_loop, name="relay", daemon=True).start()
@@ -840,6 +876,7 @@ class Engine:
 
     def flush_history(self, sample_people=False):
         """Write each camera's new crossings (and, when asked, its head count) to history.db."""
+        failed = False
         for cam in list(self.cameras.values())[:ACTIVE_CAMERA_COUNT]:
             with cam.lock:
                 d_in, d_out = cam.counter.in_count - cam.saved_in, cam.counter.out_count - cam.saved_out
@@ -852,16 +889,47 @@ class Engine:
                 if people is not None:
                     self.history.add_people(cam.cfg["id"], people)
             except Exception:
+                failed = True
                 log.exception("Could not write the count history for %s", cam.cfg["id"])
+        if not failed:
+            self.history_ok_at = time.monotonic()   # /healthz goes "down" when this stops moving
 
     def history_loop(self):
-        last_sample = 0.0
+        last_sample, last_backup = 0.0, float("-inf")   # monotonic() can be below 6 h on a freshly booted server: 0.0 would delay the first backup
         while True:
             time.sleep(HISTORY_FLUSH_S)
             sample = time.monotonic() - last_sample >= PEOPLE_SAMPLE_S
             if sample:
                 last_sample = time.monotonic()
             self.flush_history(sample)
+            if time.monotonic() - last_backup >= BACKUP_EVERY_S:   # the first pass backs up right after start
+                last_backup = time.monotonic()
+                try:
+                    self.last_backup = f"{self.history.backup(self.backup_dir).name} at {datetime.now(self.history.tz):%Y-%m-%d %H:%M}"
+                except Exception:
+                    log.exception("Could not back up the count history")
+
+    def health(self):
+        """What /healthz and /api/health say. "down" = counts are being lost or wrong; "degraded" = camera or MediaMTX trouble."""
+        alive = {t.name for t in threading.enumerate()}
+        problems, warnings = [], []
+        dead = sorted(self.thread_names - alive)
+        if dead:
+            problems.append("stopped threads: " + ", ".join(dead[:6]))
+        if self.detector_error:
+            problems.append("gate detector failed to start: " + self.detector_error)
+        history_age = time.monotonic() - self.history_ok_at
+        if history_age > 6 * HISTORY_FLUSH_S:
+            problems.append(f"count history not written for {history_age:.0f} s")
+        if self.relay_down:
+            warnings.append("MediaMTX is unreachable: cameras are read directly")
+        active = list(self.cameras.values())[:ACTIVE_CAMERA_COUNT]
+        offline = [c.cfg["name"] for c in active if c.cfg["role"] != "off" and c.status != "live"]
+        if offline:
+            warnings.append(f"{len(offline)} cameras offline: " + ", ".join(offline[:5]) + (" ..." if len(offline) > 5 else ""))
+        return {"status": "down" if problems else "degraded" if warnings else "ok", "problems": problems, "warnings": warnings,
+                "cameras": {"active": len(active), "online": sum(c.status == "live" for c in active)},
+                "history_write_age_s": round(history_age), "last_backup": self.last_backup, "uptime_s": round(time.monotonic() - self.started_at)}
 
     def health_loop(self):
         """Every HEALTH_S: say what is wrong and why (offline, slow source, small picture, reconnects, overloaded CPU)."""
@@ -1179,7 +1247,22 @@ def logout():
 
 @app.get("/healthz")
 def healthz():
-    return "ok"
+    """Public and minimal (Docker health check, uptime monitors): 503 only when counting itself is broken. Details: /api/health."""
+    status = engine.health()["status"] if engine is not None else "down"
+    return jsonify(status=status), 503 if status == "down" else 200
+
+
+@app.get("/api/health")
+def health_detail():
+    return jsonify(engine.health())
+
+
+@app.after_request
+def audit(res):
+    """One log line for every change request (who, from where, what, outcome); bodies are never logged, they hold passwords."""
+    if request.method in ("POST", "PUT", "DELETE") and not request.path.startswith("/webrtc"):
+        log.info("audit user=%s ip=%s %s %s -> %s", session.get("user", "-"), client_ip(), request.method, request.path, res.status_code)
+    return res
 
 
 @app.get("/authz")

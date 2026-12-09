@@ -219,7 +219,7 @@ class AppTests(unittest.TestCase):
             self.assertEqual(client.get("/api/cameras").status_code, 401)           # API: 401 JSON
             self.assertEqual(client.get("/").headers["Location"], "/login")         # page: redirect to login
             self.assertEqual(client.get("/login").status_code, 200)
-            self.assertEqual(client.get("/healthz").status_code, 200)
+            self.assertEqual(client.get("/healthz").get_json(), {"status": "down"})   # public; 503 while no engine runs
             self.assertEqual(client.get("/static/monitor/img/cm.png").status_code, 302)  # photos need a login
             bad = client.post("/login", json={"username": "admin", "password": "nope"})
             self.assertEqual(bad.status_code, 401)
@@ -357,6 +357,46 @@ class AppTests(unittest.TestCase):
         finally:
             app.RELAY_API, app.RELAY_API_PASS = old
         self.assertEqual(seen["Authorization"], "Basic " + __import__("base64").b64encode(b"analytics:pw").decode())
+
+    def test_health_says_down_only_when_counting_is_broken(self):
+        engine = app.Engine.__new__(app.Engine)
+        engine.cameras = {"c1": cam(id="c1")}
+        engine.cameras["c1"].status = "live"
+        engine.detector_error, engine.last_backup = None, None
+        engine.history_ok_at = app.time.monotonic()
+        engine.started_at, engine.thread_names = app.time.monotonic(), {"history"}
+        self.assertEqual(engine.health()["status"], "down")                    # the history thread is not running
+        engine.thread_names = set()
+        self.assertEqual(engine.health()["status"], "ok")
+        engine.cameras["c1"].status = "offline"
+        report = engine.health()
+        self.assertEqual((report["status"], report["cameras"]), ("degraded", {"active": 1, "online": 0}))   # offline camera: not a failure
+        engine.history_ok_at -= 6 * app.HISTORY_FLUSH_S + 1
+        self.assertEqual(engine.health()["status"], "down")                    # counts are no longer saved
+        engine.history_ok_at, engine.detector_error = app.time.monotonic(), "boom"
+        self.assertEqual(engine.health()["status"], "down")
+        old, app.engine, app.AUTH = app.engine, engine, ("admin", "admin123")
+        client = app.app.test_client()
+        try:
+            self.assertEqual(client.get("/healthz").status_code, 503)
+            self.assertEqual(client.get("/api/health").status_code, 401)       # the detail needs a login
+        finally:
+            app.engine, app.AUTH = old, ("admin", "admin123")
+
+    def test_changes_are_audited_without_bodies_and_ffmpeg_errors_hide_passwords(self):
+        client = app.app.test_client()
+        with self.assertLogs("analytics", "INFO") as logs:
+            client.post("/login", json={"username": "admin", "password": "very-secret-body"})
+            client.post("/api/cameras/c1/config", json={"role": "off"})
+        text = "\n".join(logs.output)
+        self.assertIn("audit user=- ip=127.0.0.1 POST /api/cameras/c1/config -> 401", text)
+        self.assertNotIn("very-secret-body", text)
+        import io
+        proc = type("P", (), {"stderr": io.BytesIO(b"rtsp://admin:hunter2@10.0.0.5:554/ch1: Connection refused\n")})()
+        with self.assertLogs("analytics", "WARNING") as logs:
+            app.log_stderr(proc, "c1").join(2)
+        self.assertIn("rtsp://***@10.0.0.5:554/ch1: Connection refused", logs.output[0])
+        self.assertNotIn("hunter2", logs.output[0])
 
     def test_playout_evens_out_a_burst_and_stays_live(self):
         burst = [(10.00, 1, "a"), (10.00, 2, "b"), (10.00, 3, "c")]    # three frames arrive together

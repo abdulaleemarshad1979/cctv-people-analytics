@@ -38,5 +38,23 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual((avg, peak), (20.0, 30))
 
 
+    def test_backup_restores_a_damaged_database_and_keeps_only_recent_days(self):
+        history = History(self.path)
+        history.add_counts("cam01", 5, 2)
+        backups = Path(self.dir.name) / "backups"
+        for day in range(1, 4):   # older days that rotate out
+            (backups).mkdir(exist_ok=True)
+            (backups / f"history-2020-01-0{day}.db").write_bytes(b"old")
+        made = history.backup(backups, keep=2)
+        self.assertEqual(sorted(p.name for p in backups.glob("history-*.db")), sorted([made.name, "history-2020-01-03.db"]))
+        history.add_counts("cam01", 100, 0)                         # after the backup: lost by a restore
+        self.path.write_bytes(b"this is not a sqlite file" * 100)  # disk damage
+        restored = History(self.path, backup_dir=backups)
+        self.assertEqual(restored.totals(), {"cam01": (5, 2)})
+        self.assertTrue(list(Path(self.dir.name).glob("history.db.corrupt-*")))   # the damaged file is kept for inspection
+        self.path.write_bytes(b"garbage" * 100)
+        self.assertEqual(History(self.path, backup_dir=None).totals(), {})        # no backup: starts empty, still runs
+
+
 if __name__ == "__main__":
     unittest.main()
